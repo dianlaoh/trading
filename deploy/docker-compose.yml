@@ -1,0 +1,113 @@
+# ============================================================
+# 校园二手交易平台 · 生产部署（镜像拉取模式）
+# 场景：只有静态 IP、无域名，走 HTTP（web 监听 80）
+# MySQL 使用你已有的数据库（在 .env.production 里配 DB_HOST 等）
+#
+# CI/CD：Gitee Go 构建好 backend / web 两个镜像推到仓库，
+#        服务器只负责拉取重启，不在本机编译。
+#
+# 用法（首次）：
+#   1. cp .env.production.example .env.production  并填好真实值（含服务器IP、密钥）
+#   2. 新建 deploy/.env，写入镜像仓库地址（compose 变量替换用，见下方注释）
+#   3. docker login <你的镜像仓库>
+#   4. docker compose pull && docker compose up -d
+# 之后由流水线自动 pull + up，无需手动操作。
+# ============================================================
+
+# 镜像地址由 deploy/.env 提供变量替换（compose 默认读取同目录 .env）：
+#   REGISTRY=registry.cn-hangzhou.aliyuncs.com
+#   NAMESPACE=你的命名空间
+#   RABBITMQ_USERNAME=ruoyi        # rabbitmq 容器初始账号，须与 .env.production 后端配置一致
+#   RABBITMQ_PASSWORD=强密码
+#   RABBITMQ_VHOST=/
+# 注意：deploy/.env（compose 变量）与 deploy/.env.production（后端应用配置）是两个不同文件，别混。
+
+services:
+  backend:
+    image: ${REGISTRY}/${NAMESPACE}/trading-backend:latest
+    container_name: trading-backend
+    restart: unless-stopped
+    # 内存上限：失控只撑爆容器并自动重启，不拖垮整机（1.6G 小机必需）
+    mem_limit: 700m
+    environment:
+      - TZ=Asia/Shanghai
+      - LOG_PATH=/app/logs
+      # JVM 调优（覆盖镜像内置的 -Xmx512m），适配 1.6G 内存。
+      # 关键改动：Tomcat 线程 800->50（释放约 90M 线程栈）、堆 384->320 让 64M 给 Metaspace（128->224 根除 Metaspace OOM）；
+      #          生产关 Swagger/devtools（dev 与生产共用 application.yml，故只在此处用 -D 覆盖，开发端 Swagger 不受影响）。
+      - JAVA_OPTS=-Xms256m -Xmx320m -XX:MaxMetaspaceSize=224m -XX:MaxDirectMemorySize=48m -Xss512k -XX:ReservedCodeCacheSize=64m -XX:+UseSerialGC -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai -Dserver.tomcat.threads.max=50 -Dserver.tomcat.threads.min-spare=10 -Dserver.tomcat.accept-count=200 -Dspringdoc.api-docs.enabled=false -Dspringdoc.swagger-ui.enabled=false -Dspring.devtools.restart.enabled=false
+    # 让容器内可用 host.docker.internal 访问宿主机上的 MySQL（你的数据库在宿主机）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # 生产 .env：应用从工作目录 ./ 读取（RuoYiApplication 用 dotenv 加载）
+      - ./.env.production:/app/.env:ro
+      # 上传文件持久化（容器内为 /app/uploadPath）
+      - trading-uploads:/app/uploadPath
+      - trading-logs:/app/logs
+    depends_on:
+      - rabbitmq
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    networks:
+      - trading-net
+    # 注意：不向宿主机暴露 8080，只允许同网络的 web 容器访问，更安全
+    # Redis 复用宿主机已有实例（见 .env.production 的 REDIS_HOST），不再内置 redis 服务
+
+  # 实时聊天消息队列（WebSocket+MQ 升级）
+  # 小内存机加固：mem_limit 256m + rabbitmq.conf 内存高水位 150MiB；用 alpine 版且不开 management 插件省内存。
+  # 凭证由 deploy/.env 的 RABBITMQ_USERNAME/PASSWORD 注入，须与 .env.production 中后端用的值一致。
+  rabbitmq:
+    image: rabbitmq:3.13-alpine
+    container_name: trading-rabbitmq
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      - TZ=Asia/Shanghai
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USERNAME:-ruoyi}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD:-change_me}
+      - RABBITMQ_DEFAULT_VHOST=${RABBITMQ_VHOST:-/}
+    volumes:
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - trading-rabbitmq:/var/lib/rabbitmq
+    networks:
+      - trading-net
+    # 不向宿主机暴露 5672，只允许同网络的 backend 访问
+
+  # 管理后台前端 + 反向代理（镜像内置 nginx 路由，见 ruoyi-vue3-frontend/nginx.conf）
+  web:
+    image: ${REGISTRY}/${NAMESPACE}/trading-web:latest
+    container_name: trading-web
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    networks:
+      - trading-net
+
+  # 自动部署：监控 ACR，发现 backend/web 有新镜像就自动拉取并重启
+  # （仅作用于带 watchtower.enable=true 标签的容器；凭证复用 docker login 的 config.json）
+  watchtower:
+    image: docker.m.daocloud.io/containrrr/watchtower
+    container_name: watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /root/.docker/config.json:/config.json:ro
+    command: --interval 180 --cleanup --label-enable
+    environment:
+      - TZ=Asia/Shanghai
+    networks:
+      - trading-net
+
+volumes:
+  trading-uploads:
+  trading-logs:
+  trading-rabbitmq:
+
+networks:
+  trading-net:
+    driver: bridge
